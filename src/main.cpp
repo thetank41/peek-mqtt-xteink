@@ -40,6 +40,13 @@ using keys::Key;
 #ifndef PEEK_MQTT_TOPIC
 #define PEEK_MQTT_TOPIC     "peek/text/thetank41"
 #endif
+// Raw 1-bit framebuffer topic: payload is exactly 52272 bytes
+// (792*528/8 = PHYS_W * PHYS_H / 8), MSB-first, byte N is 8 pixels of
+// physical row (N / 99), starting at physical column (N % 99) * 8.
+// 0 = black, 1 = white.
+#ifndef PEEK_MQTT_RAW_TOPIC
+#define PEEK_MQTT_RAW_TOPIC "peek/raw/thetank41"
+#endif
 #ifndef PEEK_MQTT_CLIENT_ID
 #define PEEK_MQTT_CLIENT_ID "xteink-peek-01"
 #endif
@@ -84,9 +91,10 @@ static int pickFont(const char* s) {
 static void renderCentered(const std::string& text) {
   clear(true);
 
-  // Pass 1: find a font size where every space-delimited run fits.
+  // Pass 1: try each font from biggest to smallest; pick the biggest where
+  // every space-delimited word fits the line width.
   int font = F_HUGE;
-  for (; font > F_SMALL; font--) {
+  for (; font >= F_SMALL; font--) {
     bool fits = true;
     size_t i = 0;
     while (i < text.size()) {
@@ -98,6 +106,8 @@ static void renderCentered(const std::string& text) {
     }
     if (fits) break;
   }
+  if (font < F_SMALL) font = F_SMALL;
+  Serial.printf("[render] font=%d (0=SMALL 1=MED 2=BIG 3=HUGE) text='%s'\n", font, text.c_str());
 
   // Pass 2: greedy wrap at the chosen size.
   std::vector<std::string> lines;
@@ -117,13 +127,21 @@ static void renderCentered(const std::string& text) {
   }
   if (!line.empty()) lines.push_back(line);
 
-  const int lineH = gfx::fontH(font) + gfx::fontH(font) / 4;
+  // Generous line spacing — 1.6× cell height reads much better than 1.25×.
+  const int lineH = gfx::fontH(font) * 8 / 5;
   int y = (H - (int)lines.size() * lineH) / 2;
+  Serial.printf("[render] %d lines at font cellH=%d lineH=%d start y=%d\n",
+                (int)lines.size(), gfx::fontH(font), lineH, y);
   for (const auto& ln : lines) {
+    int w = gfx::textW(ln.c_str(), font);
+    Serial.printf("[render]   \"%s\" textW=%d at y=%d\n", ln.c_str(), w, y);
     gfx::textC(y, ln.c_str(), font);
     y += lineH;
   }
-  showFast();
+  // First render after boot has no "previous frame" baseline for FAST_REFRESH,
+  // so lines look washed out. Force a full refresh when the dirty counter
+  // suggests we just came from a scrub too.
+  refreshFull();
 }
 
 // ---- WiFi + MQTT ------------------------------------------------------------
@@ -131,11 +149,29 @@ WiFiClient netClient;
 PubSubClient mqtt(netClient);
 
 static volatile bool pendingRender = false;
+static volatile bool pendingRaw    = false;
 static std::string  pendingText;
+// Raw framebuffer staging. Panel is 792x528 = 52272 bytes, 1 bpp MSB-first,
+// 1=white. PC pre-renders with Pillow at TTF quality and publishes the raw
+// bytes to PEEK_MQTT_RAW_TOPIC.
+static uint8_t      pendingFbBuf[epd::FB_SIZE];
+static size_t       pendingFbLen = 0;
 
-static void onMqtt(char*, byte* payload, unsigned int len) {
-  pendingText.assign((const char*)payload, len);
-  pendingRender = true;
+static void onMqtt(char* topic, byte* payload, unsigned int len) {
+  if (strcmp(topic, PEEK_MQTT_RAW_TOPIC) == 0) {
+    if (len != epd::FB_SIZE) {
+      Serial.printf("[mqtt raw] bad length %u (need %u) - dropping\n",
+                    len, (unsigned)epd::FB_SIZE);
+      return;
+    }
+    memcpy(pendingFbBuf, payload, epd::FB_SIZE);
+    pendingFbLen = len;
+    pendingRaw = true;
+    Serial.printf("[mqtt raw] %u bytes queued\n", len);
+  } else {
+    pendingText.assign((const char*)payload, len);
+    pendingRender = true;
+  }
 }
 
 static void showStatus(const char* msg) {
@@ -164,7 +200,9 @@ static void connectMqtt() {
     if (mqtt.connect(PEEK_MQTT_CLIENT_ID)) {
       Serial.println(" ok");
       mqtt.subscribe(PEEK_MQTT_TOPIC);
-      Serial.printf("[mqtt] subscribed %s\n", PEEK_MQTT_TOPIC);
+      mqtt.subscribe(PEEK_MQTT_RAW_TOPIC);
+      Serial.printf("[mqtt] subscribed %s and %s\n",
+                    PEEK_MQTT_TOPIC, PEEK_MQTT_RAW_TOPIC);
     } else {
       Serial.printf(" fail rc=%d\n", mqtt.state());
       for (int i = 0; i < 30; i++) {
@@ -177,11 +215,20 @@ static void connectMqtt() {
 
 void setup() {
   Serial.begin(115200);
-  delay(200);
+  delay(500);
   Serial.println("\n[peek-mqtt] boot");
+  // Tell the bootloader we booted OK so it doesn't 3-strike-rollback us while
+  // we're debugging. Default arduino-esp32 does this at app_main, but we want
+  // it as early as possible in case panel init hangs.
+  esp_ota_mark_app_valid_cancel_rollback();
+  Serial.println("[peek-mqtt] marked valid, will not rollback");
+  delay(100);
 
+  Serial.println("[peek-mqtt] keys::begin()");
   keys::begin();
+  Serial.println("[peek-mqtt] epd::begin()");
   epd::begin();
+  Serial.println("[peek-mqtt] epd ok -- showing status");
   showStatus("peek.mqtt");
 
   connectWifi();
@@ -189,7 +236,15 @@ void setup() {
 
   mqtt.setServer(PEEK_MQTT_HOST, PEEK_MQTT_PORT);
   mqtt.setCallback(onMqtt);
-  mqtt.setBufferSize(1024);
+  // 52272 raw framebuffer bytes + MQTT headers + topic. Try biggest first;
+  // PubSubClient mallocs on setBufferSize, so on ESP32-C3 OOM is real.
+  for (uint32_t sz : {65536u, 56000u, 53000u}) {
+    if (mqtt.setBufferSize(sz)) {
+      Serial.printf("[mqtt] bufferSize = %u ok  heap free=%u\n", sz, ESP.getFreeHeap());
+      break;
+    }
+    Serial.printf("[mqtt] bufferSize(%u) FAILED  heap free=%u\n", sz, ESP.getFreeHeap());
+  }
   connectMqtt();
 
   showStatus("ready");
@@ -202,7 +257,15 @@ void loop() {
   if (!mqtt.connected()) connectMqtt();
   mqtt.loop();
 
-  if (pendingRender) {
+  if (pendingRaw) {
+    pendingRaw = false;
+    // Blit the PC-rendered framebuffer in and force a full refresh for the
+    // cleanest paint. The PC produces exactly what the panel wants, in
+    // physical-row MSB-first order; no on-device font engine involved.
+    memcpy(epd::fb(), pendingFbBuf, epd::FB_SIZE);
+    epd::refreshFull();
+    Serial.println("[peek] rendered raw framebuffer");
+  } else if (pendingRender) {
     pendingRender = false;
     renderCentered(pendingText);
   }
