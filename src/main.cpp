@@ -62,8 +62,8 @@ static void quitToReader() {
 // refreshes to clear accumulated ghosting. Panel API already exposes the
 // counter.
 static void showFast() {
-  if (epd::dirtyCount() >= DIRTY_LIMIT) refreshHalf();
-  else                                  refreshFast();
+  if (epd::g_dirty >= DIRTY_LIMIT) refreshHalf();
+  else                             refreshFast();
 }
 
 // ---- render -----------------------------------------------------------------
